@@ -1,0 +1,151 @@
+# Local copy of the platform with full monitoring. Mirrors what runs on AWS:
+# app + PostgreSQL, plus Prometheus (metrics and alerts), Alertmanager
+# (routing), Grafana (dashboards) and a small alert receiver that prints
+# notifications, standing in for email/SNS.
+#
+#   docker compose up -d --build
+#   App           http://localhost:8000
+#   Grafana       http://localhost:3000   (dashboard: OpsTrack / Service overview)
+#   Prometheus    http://localhost:9090   (Alerts tab)
+#   Alertmanager  http://localhost:9093
+#   Alert log     docker compose logs -f alert-sink
+
+name: opstrack
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: opstrack
+      POSTGRES_USER: opstrack
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opstrack -d opstrack"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # Same as on AWS: a one-off step creates the tables and a data-only login
+  # for the app, using the admin login. The app never gets the admin password.
+  db-provision:
+    image: opstrack-app:local
+    build:
+      context: ./app
+      args:
+        APP_VERSION: local
+    command: ["python", "-m", "opsapp.provision"]
+    environment:
+      DB_HOST: db
+      DB_NAME: opstrack
+      DB_SSLMODE: disable
+      ADMIN_USER: opstrack
+      ADMIN_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
+      APP_DB_USER: opstrack_app
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-local-app-only}
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    restart: "no"
+
+  app:
+    image: opstrack-app:local
+    build:
+      context: ./app
+      args:
+        APP_VERSION: local
+    environment:
+      APP_ENV: local
+      DB_HOST: db
+      DB_NAME: opstrack
+      DB_USER: opstrack_app
+      DB_PASSWORD: ${APP_DB_PASSWORD:-local-app-only}
+      DB_SSLMODE: disable
+      CHAOS_ENABLED: "true"
+      CHAOS_TOKEN: ${CHAOS_TOKEN:-local-chaos-token}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db-provision:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    environment:
+      DATA_SOURCE_URI: db:5432/opstrack?sslmode=disable
+      DATA_SOURCE_USER: opstrack
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:-local-dev-only}
+    depends_on: [db]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    command: [--config.file=/etc/alertmanager/alertmanager.yml]
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+    ports:
+      - "9093:9093"
+    restart: unless-stopped
+
+  alert-sink:
+    image: python:3.13-slim
+    command: ["python", "-u", "/sink/sink.py"]
+    volumes:
+      - ./monitoring/alert-sink:/sink:ro
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change-me-locally}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/opstrack-overview.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+  # Steady background traffic so graphs and alerts have something to show.
+  # Start with: docker compose --profile load up -d loadgen
+  loadgen:
+    image: python:3.13-slim
+    profiles: [load]
+    command: ["python", "-u", "/tools/loadgen.py", "--url", "http://app:8000", "--rps", "8"]
+    volumes:
+      - ./tools:/tools:ro
+    depends_on: [app]
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  prometheus-data:
+  grafana-data:

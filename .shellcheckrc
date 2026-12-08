@@ -1,0 +1,4 @@
+source-path=SCRIPTDIR
+external-sources=true
+# AWS CLI --query uses JMESPath, whose backticks must not be expanded by the shell.
+disable=SC2016
